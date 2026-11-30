@@ -1,6 +1,6 @@
 # AgentUsage for Windows
 
-AgentUsage is a native Windows taskbar tray app for monitoring Codex usage. 
+AgentUsage is a native Windows taskbar tray app for monitoring Codex and Gemini (via local Antigravity) usage.
 
 ![AgentUsage for Windows](Assets/Previews/agent-usage-windows.png)
 
@@ -14,17 +14,21 @@ You can also run `AgentUsage.exe` directly from the extracted folder for portabl
 
 - Windows 10 or Windows 11
 - .NET Framework 4.7.2 or newer
-- Codex CLI or Codex Desktop installed and signed in
+- Codex CLI / Codex Desktop and/or a locally installed Antigravity (IDE, desktop app, or `agy` CLI)
 
 AgentUsage finds Codex through `PATH`, Codex Desktop's versioned installation directory, npm/NVM locations, Windows App Paths, and other common local installations. Set `AGENTUSAGE_CODEX_PATH` to the full path of `codex.exe` or `codex.cmd` for a custom installation.
+
+For Gemini usage, AgentUsage connects to the locally running Antigravity language server over loopback (`127.0.0.1`) with no external login prompts or telemetry. Set `AGENTUSAGE_ANTIGRAVITY_PATH` for a custom installation path, or `AGENTUSAGE_ANTIGRAVITY_URL` (and optional `AGENTUSAGE_ANTIGRAVITY_CSRF`) to target a specific local endpoint.
 
 ## Features
 
 - Five-hour and seven-day Codex usage limits
+- Live Gemini usage limits, plan tier, reset times, and prompt credits via local Antigravity
+- Multiple task tray rings automatically shown when more than one AI app is active; clicking each ring opens that agent's usage panel
 - Account plan, credits, earned resets, and reset times
-- Day, week, and cumulative activity charts
+- Day, week, and cumulative Codex activity charts
 - Ring, percentage, and combined tray display modes
-- Configurable refresh intervals and Windows startup integration
+- Configurable tracked providers, refresh intervals, and Windows startup integration
 - Windows light and dark theme support
 - In-app checks for new Windows releases
 - No analytics or telemetry

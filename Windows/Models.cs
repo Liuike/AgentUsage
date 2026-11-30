@@ -6,7 +6,89 @@ namespace AgentUsage.Windows
 {
     internal static class BuildInfo
     {
-        public const string Version = "0.5.2";
+        public const string Version = "0.6.0";
+    }
+
+    internal enum AiProvider
+    {
+        Codex,
+        Gemini
+    }
+
+    internal enum TrackedProvidersMode
+    {
+        Codex,
+        Gemini,
+        Both
+    }
+
+    internal static class ProviderInfo
+    {
+        public static readonly AiProvider[] All = new[] { AiProvider.Codex, AiProvider.Gemini };
+
+        public static string DisplayName(AiProvider provider)
+        {
+            return provider == AiProvider.Gemini ? "Gemini" : "Codex";
+        }
+
+        public static string TrayTitle(AiProvider provider)
+        {
+            return provider == AiProvider.Gemini ? "Gemini (Antigravity)" : "Codex";
+        }
+
+        public static bool IsTracked(TrackedProvidersMode mode, AiProvider provider)
+        {
+            if (mode == TrackedProvidersMode.Both) return true;
+            if (mode == TrackedProvidersMode.Codex) return provider == AiProvider.Codex;
+            return provider == AiProvider.Gemini;
+        }
+
+        public static List<AiProvider> Tracked(TrackedProvidersMode mode)
+        {
+            var result = new List<AiProvider>();
+            for (int i = 0; i < All.Length; i++)
+            {
+                if (IsTracked(mode, All[i])) result.Add(All[i]);
+            }
+            return result;
+        }
+
+        public static List<AiProvider> ActiveTrayProviders(TrackedProvidersMode mode, IDictionary<AiProvider, ProviderState> states)
+        {
+            var tracked = Tracked(mode);
+            var active = new List<AiProvider>();
+            for (int i = 0; i < tracked.Count; i++)
+            {
+                ProviderState state;
+                if (states != null && states.TryGetValue(tracked[i], out state) && state != null && state.IsActive)
+                {
+                    active.Add(tracked[i]);
+                }
+            }
+            if (active.Count > 0) return active;
+            var fallback = new List<AiProvider>();
+            fallback.Add(tracked.Count > 0 ? tracked[0] : AiProvider.Codex);
+            return fallback;
+        }
+    }
+
+    internal sealed class ProviderState
+    {
+        public readonly AiProvider Provider;
+        public UsageSnapshot Snapshot { get; set; }
+        public string Error { get; set; }
+        public bool Refreshing { get; set; }
+        public bool IsInstalled { get; set; }
+
+        public ProviderState(AiProvider provider)
+        {
+            Provider = provider;
+        }
+
+        public bool IsActive
+        {
+            get { return Snapshot != null; }
+        }
     }
 
     internal sealed class RateWindow
@@ -14,6 +96,7 @@ namespace AgentUsage.Windows
         public double UsedPercent;
         public int? WindowMinutes;
         public DateTime? ResetsAt;
+        public string Label;
 
         public double RemainingPercent
         {
@@ -24,6 +107,7 @@ namespace AgentUsage.Windows
         {
             get
             {
+                if (!string.IsNullOrEmpty(Label)) return Label;
                 if (!WindowMinutes.HasValue || WindowMinutes.Value <= 0) return "Limit";
                 int minutes = WindowMinutes.Value;
                 int days = minutes / 1440;
@@ -41,8 +125,10 @@ namespace AgentUsage.Windows
     internal sealed class CreditSnapshot
     {
         public double? Balance;
+        public double? MonthlyLimit;
         public bool HasCredits;
         public bool Unlimited;
+        public bool IsPromptCredits;
     }
 
     internal sealed class ResetCredit
@@ -81,8 +167,11 @@ namespace AgentUsage.Windows
 
     internal sealed class UsageSnapshot
     {
+        public AiProvider Provider = AiProvider.Codex;
+        public string SourceLabel;
         public RateWindow FiveHour;
         public RateWindow SevenDay;
+        public readonly List<RateWindow> ExtraWindows = new List<RateWindow>();
         public CreditSnapshot Credits;
         public int? AvailableResets;
         public readonly List<ResetCredit> ResetCredits = new List<ResetCredit>();
@@ -90,6 +179,11 @@ namespace AgentUsage.Windows
         public string Plan;
         public CodexActivitySnapshot Activity;
         public DateTime UpdatedAt;
+
+        public bool HasLimits
+        {
+            get { return FiveHour != null || SevenDay != null; }
+        }
     }
 
     internal enum ActivityPeriod
@@ -144,6 +238,15 @@ namespace AgentUsage.Windows
             if (snapshot == null) return "--";
             if (snapshot.Unlimited) return "Unlimited";
             if (!snapshot.HasCredits || !snapshot.Balance.HasValue) return "--";
+            if (snapshot.IsPromptCredits)
+            {
+                string remaining = Math.Round(snapshot.Balance.Value).ToString("N0", CultureInfo.CurrentCulture);
+                if (snapshot.MonthlyLimit.HasValue && snapshot.MonthlyLimit.Value > 0)
+                {
+                    return remaining + " / " + Math.Round(snapshot.MonthlyLimit.Value).ToString("N0", CultureInfo.CurrentCulture);
+                }
+                return remaining;
+            }
             return snapshot.Balance.Value < 100
                 ? "$" + snapshot.Balance.Value.ToString("0.00", CultureInfo.InvariantCulture)
                 : "$" + snapshot.Balance.Value.ToString("0", CultureInfo.InvariantCulture);

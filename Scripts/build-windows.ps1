@@ -50,6 +50,7 @@ $sources = @(
     (Join-Path $windowsRoot "Models.cs"),
     (Join-Path $windowsRoot "SettingsStore.cs"),
     (Join-Path $windowsRoot "CodexClient.cs"),
+    (Join-Path $windowsRoot "AntigravityClient.cs"),
     (Join-Path $windowsRoot "ReleaseUpdateChecker.cs"),
     (Join-Path $windowsRoot "AgentUsageForm.cs"),
     (Join-Path $windowsRoot "Program.cs")
@@ -66,6 +67,7 @@ $arguments = @(
     "/reference:System.dll",
     "/reference:System.Core.dll",
     "/reference:System.Drawing.dll",
+    "/reference:System.Management.dll",
     "/reference:System.Windows.Forms.dll",
     "/reference:System.Web.Extensions.dll",
     "/reference:System.Net.Http.dll"
@@ -83,10 +85,12 @@ $probeArguments = @(
     "/out:$outputRoot\AgentUsage.Probe.exe",
     "/reference:System.dll",
     "/reference:System.Core.dll",
+    "/reference:System.Management.dll",
     "/reference:System.Web.Extensions.dll"
 ) + @(
     (Join-Path $windowsRoot "Models.cs"),
     (Join-Path $windowsRoot "CodexClient.cs"),
+    (Join-Path $windowsRoot "AntigravityClient.cs"),
     (Join-Path $windowsRoot "ReleaseUpdateChecker.cs"),
     (Join-Path $windowsRoot "ProbeProgram.cs")
 )

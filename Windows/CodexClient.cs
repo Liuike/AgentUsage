@@ -75,6 +75,8 @@ namespace AgentUsage.Windows
             });
 
             var snapshot = new UsageSnapshot();
+            snapshot.Provider = AiProvider.Codex;
+            snapshot.SourceLabel = "Codex";
             if (windows.Count == 1 && windows[0].WindowMinutes.HasValue && windows[0].WindowMinutes.Value >= 1440)
                 snapshot.SevenDay = windows[0];
             else if (windows.Count > 0)

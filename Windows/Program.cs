@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
@@ -8,10 +9,10 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("AgentUsage")]
 [assembly: AssemblyProduct("AgentUsage for Windows")]
-[assembly: AssemblyDescription("Codex usage in the Windows notification area")]
+[assembly: AssemblyDescription("Codex and Gemini (Antigravity) usage in the Windows notification area")]
 [assembly: AssemblyCompany("AgentUsage")]
-[assembly: AssemblyVersion("0.5.2.0")]
-[assembly: AssemblyFileVersion("0.5.2.0")]
+[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyFileVersion("0.6.0.0")]
 [assembly: ComVisible(false)]
 
 namespace AgentUsage.Windows
@@ -32,7 +33,8 @@ namespace AgentUsage.Windows
                 using (var preview = new AgentUsageForm(new SettingsStore(previewSettings), false))
                 {
                     preview.SetPreviewData();
-                    preview.ToggleNearTaskbar();
+                    AiProvider initial = Array.IndexOf(args, "--gemini") >= 0 ? AiProvider.Gemini : AiProvider.Codex;
+                    preview.ToggleForProvider(initial);
                     Application.Run(preview);
                 }
                 return;
@@ -47,9 +49,10 @@ namespace AgentUsage.Windows
                 using (var preview = new AgentUsageForm(new SettingsStore(previewRoot), false))
                 {
                     preview.SetPreviewData();
-                    preview.RenderPreview(Path.Combine(previewRoot, "day.png"), ActivityPeriod.Day, true);
-                    preview.RenderPreview(Path.Combine(previewRoot, "week.png"), ActivityPeriod.Week, true);
-                    preview.RenderPreview(Path.Combine(previewRoot, "cumulative.png"), ActivityPeriod.Cumulative, true);
+                    preview.RenderPreview(Path.Combine(previewRoot, "codex-day.png"), AiProvider.Codex, ActivityPeriod.Day, true);
+                    preview.RenderPreview(Path.Combine(previewRoot, "codex-week.png"), AiProvider.Codex, ActivityPeriod.Week, false);
+                    preview.RenderPreview(Path.Combine(previewRoot, "gemini.png"), AiProvider.Gemini, ActivityPeriod.Day, false);
+                    preview.RenderPreview(Path.Combine(previewRoot, "gemini-expanded.png"), AiProvider.Gemini, ActivityPeriod.Day, true);
                     preview.RenderTrayPreviews(previewRoot);
                 }
                 return;
@@ -74,7 +77,8 @@ namespace AgentUsage.Windows
 
     internal sealed class TrayApplicationContext : ApplicationContext
     {
-        private readonly NotifyIcon tray;
+        private readonly Dictionary<AiProvider, NotifyIcon> trays = new Dictionary<AiProvider, NotifyIcon>();
+        private readonly List<ContextMenuStrip> menus = new List<ContextMenuStrip>();
         private readonly AgentUsageForm form;
         private readonly RegisteredWaitHandle showRegistration;
 
@@ -82,15 +86,38 @@ namespace AgentUsage.Windows
         {
             var settings = new SettingsStore();
             form = new AgentUsageForm(settings);
-            tray = new NotifyIcon();
-            tray.Visible = true;
-            tray.Text = "AgentUsage";
-            tray.MouseClick += delegate(object sender, MouseEventArgs e)
+
+            for (int i = 0; i < ProviderInfo.All.Length; i++)
             {
-                if (e.Button == MouseButtons.Left) form.ToggleNearTaskbar();
-            };
+                AiProvider provider = ProviderInfo.All[i];
+                var menu = BuildTrayMenu(provider);
+                menus.Add(menu);
+
+                var icon = new NotifyIcon();
+                icon.Text = ProviderInfo.TrayTitle(provider);
+                icon.ContextMenuStrip = menu;
+                icon.Visible = false;
+                icon.MouseClick += delegate(object sender, MouseEventArgs e)
+                {
+                    if (e.Button == MouseButtons.Left) form.ToggleForProvider(provider);
+                };
+                trays[provider] = icon;
+            }
+
+            form.ExitRequested += delegate { Exit(); };
+            form.AttachTrays(trays);
+            IntPtr ignored = form.Handle;
+            showRegistration = ThreadPool.RegisterWaitForSingleObject(showSignal, delegate
+            {
+                if (!form.IsDisposed) form.BeginInvoke((MethodInvoker)delegate { if (!form.Visible) form.ShowDefaultProvider(); });
+            }, null, Timeout.Infinite, false);
+            if (show) form.ShowDefaultProvider();
+        }
+
+        private ContextMenuStrip BuildTrayMenu(AiProvider provider)
+        {
             var menu = new ContextMenuStrip();
-            menu.Items.Add("Open AgentUsage", null, delegate { form.ToggleNearTaskbar(); });
+            menu.Items.Add("Open " + ProviderInfo.DisplayName(provider) + " Usage", null, delegate { form.ShowForProvider(provider); });
             menu.Items.Add("Refresh", null, delegate { form.RefreshUsage(); });
             menu.Items.Add(new ToolStripSeparator());
             var startup = new ToolStripMenuItem("Open on Startup");
@@ -100,20 +127,12 @@ namespace AgentUsage.Windows
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit AgentUsage", null, delegate { Exit(); });
             menu.Opening += delegate { startup.Checked = SettingsStore.OpenOnStartup; };
-            tray.ContextMenuStrip = menu;
-            form.ExitRequested += delegate { Exit(); };
-            form.AttachTray(tray);
-            IntPtr ignored = form.Handle;
-            showRegistration = ThreadPool.RegisterWaitForSingleObject(showSignal, delegate
-            {
-                if (!form.IsDisposed) form.BeginInvoke((MethodInvoker)delegate { if (!form.Visible) form.ToggleNearTaskbar(); });
-            }, null, Timeout.Infinite, false);
-            if (show) form.ToggleNearTaskbar();
+            return menu;
         }
 
         private void Exit()
         {
-            tray.Visible = false;
+            foreach (NotifyIcon icon in trays.Values) icon.Visible = false;
             ExitThread();
         }
 
@@ -121,9 +140,13 @@ namespace AgentUsage.Windows
         {
             if (disposing)
             {
-                tray.Visible = false;
+                foreach (NotifyIcon icon in trays.Values)
+                {
+                    icon.Visible = false;
+                    icon.Dispose();
+                }
+                for (int i = 0; i < menus.Count; i++) menus[i].Dispose();
                 if (showRegistration != null) showRegistration.Unregister(null);
-                tray.Dispose();
                 form.Dispose();
             }
             base.Dispose(disposing);

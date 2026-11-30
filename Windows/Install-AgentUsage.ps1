@@ -25,7 +25,7 @@ $shortcutPath = Join-Path ([Environment]::GetFolderPath("Programs")) "AgentUsage
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $installRoot "AgentUsage.exe"
 $shortcut.WorkingDirectory = $installRoot
-$shortcut.Description = "Codex usage in the Windows notification area"
+$shortcut.Description = "Codex and Gemini (Antigravity) usage in the Windows notification area"
 $shortcut.Save()
 
 Start-Process -FilePath (Join-Path $installRoot "AgentUsage.exe") -ArgumentList "--show"

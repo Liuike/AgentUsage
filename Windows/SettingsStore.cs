@@ -46,6 +46,18 @@ namespace AgentUsage.Windows
             File.WriteAllLines(path, lines.ToArray());
         }
 
+        public TrackedProvidersMode Providers
+        {
+            get
+            {
+                int raw = GetInt("trackedProviders", (int)TrackedProvidersMode.Both);
+                return Enum.IsDefined(typeof(TrackedProvidersMode), raw)
+                    ? (TrackedProvidersMode)raw
+                    : TrackedProvidersMode.Both;
+            }
+            set { Set("trackedProviders", ((int)value).ToString()); }
+        }
+
         public int RefreshSeconds
         {
             get { return GetInt("refreshSeconds", 60); }
@@ -99,20 +111,29 @@ namespace AgentUsage.Windows
         {
             get
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-                    return key != null && key.GetValue("AgentUsage") != null;
+                try
+                {
+                    using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                        return key != null && key.GetValue("AgentUsage") != null;
+                }
+                catch { return false; }
             }
             set
             {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                try
                 {
-                    if (value)
+                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
                     {
-                        string executable = Assembly.GetExecutingAssembly().Location;
-                        key.SetValue("AgentUsage", "\"" + executable + "\" --startup", RegistryValueKind.String);
+                        if (key == null) return;
+                        if (value)
+                        {
+                            string executable = Assembly.GetExecutingAssembly().Location;
+                            key.SetValue("AgentUsage", "\"" + executable + "\" --startup", RegistryValueKind.String);
+                        }
+                        else key.DeleteValue("AgentUsage", false);
                     }
-                    else key.DeleteValue("AgentUsage", false);
                 }
+                catch { }
             }
         }
     }

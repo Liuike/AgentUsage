@@ -6,7 +6,6 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -16,25 +15,26 @@ namespace AgentUsage.Windows
     {
         public const string Version = BuildInfo.Version;
         private const int CanvasWidth = 360;
-        private const int CollapsedHeight = 418;
-        private const int ExpandedHeight = 638;
         private static readonly int[] RefreshIntervals = { 5, 15, 30, 60, 300, 900, 1800, 3600 };
 
         private readonly SettingsStore settings;
-        private readonly CodexClient client = new CodexClient();
+        private readonly CodexClient codexClient = new CodexClient();
+        private readonly AntigravityClient antigravityClient = new AntigravityClient();
+        private readonly Dictionary<AiProvider, ProviderState> states = new Dictionary<AiProvider, ProviderState>();
         private readonly Timer refreshTimer = new Timer();
         private readonly Timer updateTimer = new Timer();
-        private UsageSnapshot snapshot;
-        private string error;
-        private bool refreshing;
+        private Dictionary<AiProvider, NotifyIcon> trays = new Dictionary<AiProvider, NotifyIcon>();
         private bool optionsExpanded;
         private string latestVersion;
         private bool updateCheckInProgress;
         private Point logicalMouse = new Point(-100, -100);
         private string hoverText;
-        private NotifyIcon tray;
         private float scale = 1;
         private ActivityPeriod? previewPeriod;
+        private AiProvider selectedProvider = AiProvider.Codex;
+        private DateTime lastDeactivatedAt = DateTime.MinValue;
+        private AiProvider lastHiddenProvider = AiProvider.Codex;
+        private LayoutState layout = new LayoutState();
 
         public event EventHandler ExitRequested;
         public event EventHandler TrayAppearanceChanged;
@@ -44,7 +44,10 @@ namespace AgentUsage.Windows
         public AgentUsageForm(SettingsStore settings, bool autoStart)
         {
             this.settings = settings;
+            states[AiProvider.Codex] = new ProviderState(AiProvider.Codex);
+            states[AiProvider.Gemini] = new ProviderState(AiProvider.Gemini);
             optionsExpanded = settings.OptionsExpanded;
+
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
@@ -62,7 +65,12 @@ namespace AgentUsage.Windows
             MouseWheel += HandleMouseWheel;
             MouseLeave += delegate { logicalMouse = new Point(-100, -100); hoverText = null; Invalidate(); };
             MouseUp += HandleMouseUp;
-            Deactivate += delegate { Hide(); };
+            Deactivate += delegate
+            {
+                lastDeactivatedAt = DateTime.UtcNow;
+                lastHiddenProvider = selectedProvider;
+                Hide();
+            };
             Shown += delegate { NativeMethods.ConfigureWindow(Handle); };
             KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Hide(); };
 
@@ -77,9 +85,9 @@ namespace AgentUsage.Windows
             }
         }
 
-        public void AttachTray(NotifyIcon value)
+        public void AttachTrays(Dictionary<AiProvider, NotifyIcon> value)
         {
-            tray = value;
+            trays = value ?? new Dictionary<AiProvider, NotifyIcon>();
             UpdateTrayAppearance();
         }
 
@@ -102,7 +110,9 @@ namespace AgentUsage.Windows
                 if (i == 157) tokens = 1950000000;
                 activity.DailyUsage.Add(new TokenUsageDay { StartDate = start.AddDays(i).ToString("yyyy-MM-dd"), Tokens = tokens });
             }
-            snapshot = new UsageSnapshot {
+            states[AiProvider.Codex].Snapshot = new UsageSnapshot {
+                Provider = AiProvider.Codex,
+                SourceLabel = "Codex",
                 Plan = "pro",
                 UpdatedAt = DateTime.Now,
                 FiveHour = new RateWindow { UsedPercent = 14, WindowMinutes = 300, ResetsAt = DateTime.Now.AddHours(2.4) },
@@ -111,10 +121,27 @@ namespace AgentUsage.Windows
                 AvailableResets = 4,
                 Activity = activity
             };
+            states[AiProvider.Codex].Error = null;
+            states[AiProvider.Codex].IsInstalled = true;
+
+            states[AiProvider.Gemini].Snapshot = new UsageSnapshot {
+                Provider = AiProvider.Gemini,
+                SourceLabel = "Antigravity",
+                Plan = "Google AI Pro",
+                AccountEmail = "developer@example.com",
+                UpdatedAt = DateTime.Now,
+                FiveHour = new RateWindow { UsedPercent = 8, WindowMinutes = 300, Label = "5h", ResetsAt = DateTime.Now.AddHours(3.6) },
+                SevenDay = new RateWindow { UsedPercent = 7, WindowMinutes = 10080, Label = "7d", ResetsAt = DateTime.Now.AddDays(4.5) },
+                Credits = new CreditSnapshot { Balance = 4250, MonthlyLimit = 5000, HasCredits = true, Unlimited = false, IsPromptCredits = true }
+            };
+            states[AiProvider.Gemini].Error = null;
+            states[AiProvider.Gemini].IsInstalled = true;
+            UpdateScaleAndSize();
         }
 
-        public void RenderPreview(string path, ActivityPeriod period, bool expanded)
+        public void RenderPreview(string path, AiProvider provider, ActivityPeriod period, bool expanded)
         {
+            selectedProvider = provider;
             previewPeriod = period;
             optionsExpanded = expanded;
             UpdateScaleAndSize();
@@ -128,12 +155,52 @@ namespace AgentUsage.Windows
 
         public void RenderTrayPreviews(string directory)
         {
-            foreach (MenuDisplayMode mode in Enum.GetValues(typeof(MenuDisplayMode)))
+            Theme theme = Theme.Current;
+            foreach (AiProvider provider in ProviderInfo.All)
             {
-                using (Icon icon = TrayIconRenderer.Render(snapshot, MenuMetric.FiveHour, mode, Theme.Current))
-                using (Bitmap bitmap = icon.ToBitmap())
-                    bitmap.Save(Path.Combine(directory, "tray-" + mode.ToString().ToLowerInvariant() + ".png"),
-                        System.Drawing.Imaging.ImageFormat.Png);
+                UsageSnapshot providerSnapshot = states[provider].Snapshot;
+                foreach (MenuDisplayMode mode in Enum.GetValues(typeof(MenuDisplayMode)))
+                {
+                    using (Icon icon = TrayIconRenderer.Render(provider, providerSnapshot, MenuMetric.AllLimits, mode, theme, true))
+                    using (Bitmap bitmap = icon.ToBitmap())
+                    {
+                        string fileName = "tray-" + provider.ToString().ToLowerInvariant() + "-" + mode.ToString().ToLowerInvariant() + ".png";
+                        bitmap.Save(Path.Combine(directory, fileName), System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }
+            }
+
+            // Render side-by-side comparison strip of both active rings on dark and light taskbars.
+            using (var strip = new Bitmap(220, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(strip))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillRectangle(new SolidBrush(Color.FromArgb(30, 31, 36)), 0, 0, 220, 48);
+                g.FillRectangle(new SolidBrush(Color.FromArgb(238, 241, 246)), 0, 48, 220, 48);
+
+                RenderStripRow(g, 8, Theme.Dark(), true);
+                RenderStripRow(g, 56, Theme.Light(), false);
+                strip.Save(Path.Combine(directory, "tray-multi-rings.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
+
+        private void RenderStripRow(Graphics g, int y, Theme theme, bool darkTaskbar)
+        {
+            MenuDisplayMode[] modes = { MenuDisplayMode.Ring, MenuDisplayMode.RingAndPercentage, MenuDisplayMode.Percentage };
+            int x = 10;
+            for (int m = 0; m < modes.Length; m++)
+            {
+                for (int p = 0; p < ProviderInfo.All.Length; p++)
+                {
+                    AiProvider provider = ProviderInfo.All[p];
+                    using (Icon icon = TrayIconRenderer.Render(provider, states[provider].Snapshot, MenuMetric.AllLimits, modes[m], theme, true, darkTaskbar))
+                    using (Bitmap bmp = icon.ToBitmap())
+                    {
+                        g.DrawImage(bmp, x, y, 28, 28);
+                        x += 32;
+                    }
+                }
+                x += 8;
             }
         }
 
@@ -167,54 +234,121 @@ namespace AgentUsage.Windows
 
         private void UpdateScaleAndSize()
         {
+            layout = ComputeLayout();
             using (Graphics graphics = CreateGraphics()) scale = Math.Max(1, graphics.DpiX / 96f);
-            ClientSize = new Size((int)Math.Ceiling(CanvasWidth * scale),
-                (int)Math.Ceiling((optionsExpanded ? ExpandedHeight : CollapsedHeight) * scale));
+            ClientSize = new Size(
+                (int)Math.Ceiling(CanvasWidth * scale),
+                (int)Math.Ceiling(layout.TotalHeight * scale));
         }
 
-        public void ToggleNearTaskbar()
+        public void ShowDefaultProvider()
         {
-            if (Visible) { Hide(); return; }
+            List<AiProvider> active = ProviderInfo.ActiveTrayProviders(settings.Providers, states);
+            ShowForProvider(active.Count > 0 ? active[0] : AiProvider.Codex);
+        }
+
+        public void ToggleForProvider(AiProvider provider)
+        {
+            if (Visible)
+            {
+                if (selectedProvider == provider) { Hide(); return; }
+                ShowForProvider(provider);
+                return;
+            }
+            if ((DateTime.UtcNow - lastDeactivatedAt).TotalMilliseconds < 250 && lastHiddenProvider == provider)
+            {
+                return;
+            }
+            ShowForProvider(provider);
+        }
+
+        public void ShowForProvider(AiProvider provider)
+        {
+            selectedProvider = provider;
+            hoverText = null;
             UpdateScaleAndSize();
             PositionNearTaskbar();
-            Show();
+            if (!Visible) Show();
             Activate();
             BringToFront();
+            NativeMethods.ConfigureWindow(Handle);
+            Invalidate();
         }
 
         private void PositionNearTaskbar()
         {
             Screen screen = Screen.FromPoint(Cursor.Position);
             Rectangle work = screen.WorkingArea;
-            Location = new Point(work.Right - Width - (int)(8 * scale), work.Bottom - Height - (int)(8 * scale));
+            int margin = (int)(8 * scale);
+            int x = Math.Max(work.Left + margin, work.Right - Width - margin);
+            int y = Math.Max(work.Top + margin, work.Bottom - Height - margin);
+            Location = new Point(x, y);
         }
 
         public void RefreshUsage()
         {
-            if (refreshing) return;
-            refreshing = true;
-            error = null;
+            List<AiProvider> tracked = ProviderInfo.Tracked(settings.Providers);
+            for (int i = 0; i < tracked.Count; i++)
+            {
+                RefreshProvider(tracked[i]);
+            }
+        }
+
+        public void RefreshProvider(AiProvider provider)
+        {
+            if (!ProviderInfo.IsTracked(settings.Providers, provider)) return;
+            ProviderState state = states[provider];
+            if (state.Refreshing) return;
+            state.Refreshing = true;
+            state.Error = null;
             Invalidate();
-            client.FetchAsync().ContinueWith(task =>
+
+            System.Threading.Tasks.Task<UsageSnapshot> fetchTask = provider == AiProvider.Gemini
+                ? antigravityClient.FetchAsync()
+                : codexClient.FetchAsync();
+
+            fetchTask.ContinueWith(task =>
             {
                 if (IsDisposed) return;
                 BeginInvoke((MethodInvoker)delegate
                 {
-                    refreshing = false;
+                    state.Refreshing = false;
                     if (task.IsFaulted)
                     {
                         Exception issue = task.Exception == null ? null : task.Exception.GetBaseException();
-                        error = issue == null ? "Unable to fetch Codex usage." : issue.Message;
+                        state.Error = issue == null
+                            ? "Unable to fetch " + ProviderInfo.DisplayName(provider) + " usage."
+                            : issue.Message;
+                        if (provider == AiProvider.Gemini)
+                        {
+                            // Clear stale Antigravity snapshot if Antigravity stopped running so the tray reflects active apps accurately.
+                            state.Snapshot = null;
+                        }
                     }
                     else
                     {
-                        snapshot = task.Result;
-                        error = null;
+                        state.Snapshot = task.Result;
+                        state.Error = null;
+                        state.IsInstalled = true;
                     }
+                    UpdateScaleAndSize();
+                    if (Visible) PositionNearTaskbar();
                     UpdateTrayAppearance();
                     Invalidate();
                 });
             });
+        }
+
+        private bool AnyRefreshing
+        {
+            get
+            {
+                foreach (ProviderState state in states.Values)
+                {
+                    if (state.Refreshing) return true;
+                }
+                return false;
+            }
         }
 
         private void ConfigureRefreshTimer()
@@ -224,9 +358,105 @@ namespace AgentUsage.Windows
             refreshTimer.Start();
         }
 
+        private LayoutState ComputeLayout()
+        {
+            var result = new LayoutState();
+            float y = 48; // Header height
+
+            AiProvider provider = selectedProvider;
+            var section = new ProviderLayout { Provider = provider, Top = y };
+            section.RefreshHit = new RectangleF(322, y + 6, 35, 35);
+            ProviderState state = states[provider];
+            UsageSnapshot snap = state.Snapshot;
+
+            if (provider == AiProvider.Codex)
+            {
+                float cursor = y + 60;
+                int bars = 0;
+                if (snap != null && snap.FiveHour != null) { bars++; cursor += 34; }
+                if (snap != null && snap.SevenDay != null) { bars++; cursor += 34; }
+                if (bars == 0) cursor += 34;
+
+                cursor += 4;
+                section.TokensY = cursor;
+                cursor += 20;
+                section.ResetsY = cursor;
+                section.ResetsHoverRect = new RectangleF(12, cursor - 2, 180, 22);
+                cursor += 20;
+
+                if (!string.IsNullOrEmpty(state.Error))
+                {
+                    section.ErrorY = cursor + 2;
+                    cursor += 20;
+                }
+
+                section.ShowActivityChart = true;
+                cursor += 12;
+                section.PeriodRect = new RectangleF(12, cursor, 336, 24);
+                cursor += 34;
+                section.ChartRect = new RectangleF(12, cursor, 336, 91);
+                cursor += 102;
+                section.Bottom = cursor;
+                y = cursor;
+            }
+            else
+            {
+                float cursor = y + 60;
+                int bars = 0;
+                if (snap != null && snap.FiveHour != null) { bars++; cursor += 34; }
+                if (snap != null && snap.SevenDay != null) { bars++; cursor += 34; }
+                if (snap != null && snap.ExtraWindows.Count > 0)
+                {
+                    int extraCount = Math.Min(2, snap.ExtraWindows.Count);
+                    bars += extraCount;
+                    cursor += extraCount * 34;
+                }
+                if (bars == 0) cursor += 34;
+
+                if (snap != null && snap.Credits != null && snap.Credits.HasCredits)
+                {
+                    cursor += 4;
+                    section.CreditsY = cursor;
+                    cursor += 20;
+                }
+                if (!string.IsNullOrEmpty(state.Error))
+                {
+                    section.ErrorY = cursor + 2;
+                    cursor += 20;
+                }
+                cursor += 10;
+                section.Bottom = cursor;
+                y = cursor;
+            }
+
+            result.Providers.Add(section);
+
+            result.OptionsDividerY = y;
+            result.OptionsHeaderHit = new RectangleF(0, y + 1, CanvasWidth, 43);
+
+            if (optionsExpanded)
+            {
+                result.ProvidersSegmentRect = new RectangleF(70, y + 53, 278, 27);
+                result.MetricSegmentRect = new RectangleF(70, y + 91, 278, 27);
+                result.DisplaySegmentRect = new RectangleF(70, y + 129, 278, 27);
+                result.RefreshSliderRect = new RectangleF(80, y + 163, 218, 28);
+                result.RefreshSliderHit = new RectangleF(75, y + 160, 230, 34);
+                result.StartupHit = new RectangleF(0, y + 197, CanvasWidth, 36);
+                result.UpdatesHit = new RectangleF(0, y + 233, CanvasWidth, 32);
+                result.QuitHit = new RectangleF(0, y + 265, CanvasWidth, 35);
+                result.TotalHeight = (int)Math.Ceiling(y + 302);
+            }
+            else
+            {
+                result.TotalHeight = (int)Math.Ceiling(y + 44);
+            }
+            return result;
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            layout = ComputeLayout();
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
@@ -236,8 +466,18 @@ namespace AgentUsage.Windows
 
             DrawHeader(g, theme);
             DrawDivider(g, theme, 48);
-            DrawProvider(g, theme);
-            DrawDivider(g, theme, 374);
+
+            for (int i = 0; i < layout.Dividers.Count; i++)
+                DrawDivider(g, theme, layout.Dividers[i]);
+
+            for (int i = 0; i < layout.Providers.Count; i++)
+            {
+                ProviderLayout section = layout.Providers[i];
+                if (section.Provider == AiProvider.Codex) DrawCodexSection(g, theme, section);
+                else DrawGeminiSection(g, theme, section);
+            }
+
+            DrawDivider(g, theme, layout.OptionsDividerY);
             DrawOptions(g, theme);
             DrawBorder(g, theme);
             DrawHover(g, theme);
@@ -247,66 +487,124 @@ namespace AgentUsage.Windows
         {
             DrawText(g, "AgentUsage", theme.Text, 12, 13, 105, 22, 14, FontStyle.Bold, StringAlignment.Near);
             DrawText(g, "v" + Version, theme.Secondary, 124, 16, 80, 18, 10, FontStyle.Regular, StringAlignment.Near);
-            DrawRefreshGlyph(g, theme, new RectangleF(327, 12, 22, 22), refreshing);
+            DrawRefreshGlyph(g, theme, new RectangleF(327, 12, 22, 22), AnyRefreshing);
         }
 
-        private void DrawProvider(Graphics g, Theme theme)
+        private void DrawCodexSection(Graphics g, Theme theme, ProviderLayout section)
         {
-            DrawText(g, "Codex", theme.Text, 12, 61, 70, 22, 14, FontStyle.Bold, StringAlignment.Near);
-            string plan = snapshot == null || string.IsNullOrEmpty(snapshot.Plan) ? "" : FriendlyPlan(snapshot.Plan);
-            DrawText(g, plan, theme.Text, 77, 64, 105, 18, 10, FontStyle.Regular, StringAlignment.Near);
-            string updated = snapshot != null ? "Updated " + snapshot.UpdatedAt.ToString("h:mm tt") : refreshing ? "Refreshing..." : "No data";
-            DrawText(g, updated, theme.Secondary, 184, 64, 139, 18, 10, FontStyle.Regular, StringAlignment.Far);
-            DrawRefreshGlyph(g, theme, new RectangleF(327, 59, 22, 22), refreshing);
+            ProviderState state = states[AiProvider.Codex];
+            UsageSnapshot snap = state.Snapshot;
+            float top = section.Top;
+
+            DrawText(g, "Codex", theme.Text, 12, top + 13, 70, 22, 14, FontStyle.Bold, StringAlignment.Near);
+            string plan = snap == null || string.IsNullOrEmpty(snap.Plan) ? "" : FriendlyPlan(snap.Plan);
+            DrawText(g, plan, theme.Text, 77, top + 16, 105, 18, 10, FontStyle.Regular, StringAlignment.Near);
+            string updated = snap != null ? "Updated " + snap.UpdatedAt.ToString("h:mm tt") : state.Refreshing ? "Refreshing..." : "No data";
+            DrawText(g, updated, theme.Secondary, 184, top + 16, 139, 18, 10, FontStyle.Regular, StringAlignment.Far);
+            DrawRefreshGlyph(g, theme, new RectangleF(327, top + 11, 22, 22), state.Refreshing);
 
             string streak = "Current streak --  ·  Longest --";
-            if (snapshot != null && snapshot.Activity != null)
+            if (snap != null && snap.Activity != null)
             {
-                streak = "Current streak " + Days(snapshot.Activity.CurrentStreakDays) + "  ·  Longest " + Days(snapshot.Activity.LongestStreakDays);
+                streak = "Current streak " + Days(snap.Activity.CurrentStreakDays) + "  ·  Longest " + Days(snap.Activity.LongestStreakDays);
             }
-            DrawText(g, streak, theme.Secondary, 12, 84, 336, 18, 10, FontStyle.Regular, StringAlignment.Near);
+            DrawText(g, streak, theme.Secondary, 12, top + 36, 336, 18, 10, FontStyle.Regular, StringAlignment.Near);
 
-            float y = 108;
-            if (snapshot != null && snapshot.FiveHour != null) { DrawUsageBar(g, theme, snapshot.FiveHour, y); y += 34; }
-            if (snapshot != null && snapshot.SevenDay != null) { DrawUsageBar(g, theme, snapshot.SevenDay, y); y += 34; }
-            if (snapshot == null || (snapshot.FiveHour == null && snapshot.SevenDay == null))
+            float y = top + 60;
+            if (snap != null && snap.FiveHour != null) { DrawUsageBar(g, theme, snap.FiveHour, y, theme.Accent); y += 34; }
+            if (snap != null && snap.SevenDay != null) { DrawUsageBar(g, theme, snap.SevenDay, y, theme.Accent); y += 34; }
+            if (snap == null || (snap.FiveHour == null && snap.SevenDay == null))
             {
                 DrawEmptyUsageBar(g, theme, y);
-                y += 34;
             }
 
-            CodexActivitySnapshot activity = snapshot == null ? null : snapshot.Activity;
+            CodexActivitySnapshot activity = snap == null ? null : snap.Activity;
             string tokens = activity == null ? "-- all time  ·  -- peak" : TokenSummary(activity);
-            DrawText(g, "Tokens", theme.Secondary, 12, 178, 60, 18, 10, FontStyle.Regular, StringAlignment.Near);
-            DrawText(g, tokens, theme.Text, 70, 178, 278, 18, 10, FontStyle.Regular, StringAlignment.Far);
-            string resets = snapshot != null && snapshot.AvailableResets.HasValue
-                ? "Resets: " + snapshot.AvailableResets.Value + " available" : "Resets: --";
-            DrawText(g, resets, theme.Text, 12, 198, 180, 18, 10, FontStyle.Regular, StringAlignment.Near);
-            DrawText(g, "Credits: " + DisplayFormatter.Credits(snapshot == null ? null : snapshot.Credits),
-                theme.Text, 195, 198, 153, 18, 10, FontStyle.Regular, StringAlignment.Far);
+            DrawText(g, "Tokens", theme.Secondary, 12, section.TokensY, 60, 18, 10, FontStyle.Regular, StringAlignment.Near);
+            DrawText(g, tokens, theme.Text, 70, section.TokensY, 278, 18, 10, FontStyle.Regular, StringAlignment.Far);
 
-            if (!string.IsNullOrEmpty(error))
+            string resets = snap != null && snap.AvailableResets.HasValue
+                ? "Resets: " + snap.AvailableResets.Value + " available" : "Resets: --";
+            DrawText(g, resets, theme.Text, 12, section.ResetsY, 180, 18, 10, FontStyle.Regular, StringAlignment.Near);
+            DrawText(g, "Credits: " + DisplayFormatter.Credits(snap == null ? null : snap.Credits),
+                theme.Text, 195, section.ResetsY, 153, 18, 10, FontStyle.Regular, StringAlignment.Far);
+
+            if (!string.IsNullOrEmpty(state.Error))
             {
-                string compact = error.Length > 75 ? error.Substring(0, 72) + "..." : error;
-                DrawText(g, compact, theme.Error, 12, 218, 336, 18, 9, FontStyle.Regular, StringAlignment.Near);
+                string compact = state.Error.Length > 75 ? state.Error.Substring(0, 72) + "..." : state.Error;
+                DrawText(g, compact, theme.Error, 12, section.ErrorY, 336, 18, 9, FontStyle.Regular, StringAlignment.Near);
             }
 
-            DrawSegments(g, theme, new RectangleF(12, 238, 336, 24),
-                new[] { "Day", "Week", "Cumulative" }, (int)CurrentPeriod);
-            DrawChart(g, theme, new RectangleF(12, 272, 336, 91), activity);
+            if (section.ShowActivityChart)
+            {
+                DrawSegments(g, theme, section.PeriodRect, new[] { "Day", "Week", "Cumulative" }, (int)CurrentPeriod);
+                DrawChart(g, theme, section.ChartRect, activity, state.Refreshing);
+            }
         }
 
-        private void DrawUsageBar(Graphics g, Theme theme, RateWindow window, float y)
+        private void DrawGeminiSection(Graphics g, Theme theme, ProviderLayout section)
+        {
+            ProviderState state = states[AiProvider.Gemini];
+            UsageSnapshot snap = state.Snapshot;
+            float top = section.Top;
+
+            DrawText(g, "Gemini", theme.Text, 12, top + 13, 66, 22, 14, FontStyle.Bold, StringAlignment.Near);
+            string plan = snap != null && !string.IsNullOrEmpty(snap.Plan)
+                ? FriendlyPlan(snap.Plan)
+                : "Antigravity";
+            DrawText(g, plan, theme.Text, 78, top + 16, 114, 18, 10, FontStyle.Regular, StringAlignment.Near);
+            string updated = snap != null ? "Updated " + snap.UpdatedAt.ToString("h:mm tt") : state.Refreshing ? "Refreshing..." : "Not active";
+            DrawText(g, updated, theme.Secondary, 188, top + 16, 135, 18, 10, FontStyle.Regular, StringAlignment.Far);
+            DrawRefreshGlyph(g, theme, new RectangleF(327, top + 11, 22, 22), state.Refreshing);
+
+            string subtitle = snap != null && !string.IsNullOrEmpty(snap.AccountEmail)
+                ? snap.AccountEmail + "  ·  Antigravity"
+                : "Local Antigravity";
+            DrawText(g, subtitle, theme.Secondary, 12, top + 36, 336, 18, 10, FontStyle.Regular, StringAlignment.Near);
+
+            float y = top + 60;
+            int bars = 0;
+            if (snap != null && snap.FiveHour != null) { DrawUsageBar(g, theme, snap.FiveHour, y, theme.GeminiAccent); y += 34; bars++; }
+            if (snap != null && snap.SevenDay != null) { DrawUsageBar(g, theme, snap.SevenDay, y, theme.GeminiAccent); y += 34; bars++; }
+            if (snap != null && snap.ExtraWindows.Count > 0)
+            {
+                int extraCount = Math.Min(2, snap.ExtraWindows.Count);
+                for (int i = 0; i < extraCount; i++)
+                {
+                    DrawUsageBar(g, theme, snap.ExtraWindows[i], y, theme.GeminiAccent);
+                    y += 34;
+                    bars++;
+                }
+            }
+            if (bars == 0)
+            {
+                DrawEmptyUsageBar(g, theme, y);
+            }
+
+            if (snap != null && snap.Credits != null && snap.Credits.HasCredits)
+            {
+                DrawText(g, "Prompt credits", theme.Secondary, 12, section.CreditsY, 130, 18, 10, FontStyle.Regular, StringAlignment.Near);
+                DrawText(g, DisplayFormatter.Credits(snap.Credits), theme.Text, 145, section.CreditsY, 203, 18, 10, FontStyle.Regular, StringAlignment.Far);
+            }
+
+            if (!string.IsNullOrEmpty(state.Error))
+            {
+                string compact = state.Error.Length > 75 ? state.Error.Substring(0, 72) + "..." : state.Error;
+                DrawText(g, compact, theme.Error, 12, section.ErrorY, 336, 18, 9, FontStyle.Regular, StringAlignment.Near);
+            }
+        }
+
+        private void DrawUsageBar(Graphics g, Theme theme, RateWindow window, float y, Color accentColor)
         {
             string reset = window.ResetsAt.HasValue ? "Refreshes " + window.ResetsAt.Value.ToString("hh:mm tt, MMM d") : "Refresh time unavailable";
-            DrawText(g, window.DurationLabel, theme.Secondary, 12, y, 28, 15, 10, FontStyle.Regular, StringAlignment.Near);
-            DrawText(g, reset, theme.Text, 40, y, 210, 15, 10, FontStyle.Regular, StringAlignment.Near);
+            DrawText(g, window.DurationLabel, theme.Secondary, 12, y, 36, 15, 10, FontStyle.Regular, StringAlignment.Near);
+            DrawText(g, reset, theme.Text, 48, y, 202, 15, 10, FontStyle.Regular, StringAlignment.Near);
             DrawText(g, DisplayFormatter.Percent(window.RemainingPercent) + " remaining", theme.Text, 252, y, 96, 15, 10, FontStyle.Regular, StringAlignment.Far);
             RectangleF track = new RectangleF(12, y + 19, 336, 6);
             using (var brush = new SolidBrush(theme.Track)) g.FillRoundedRectangle(brush, track, 3);
             RectangleF fill = track;
             fill.Width *= (float)(window.RemainingPercent / 100.0);
-            if (fill.Width > 0) using (var brush = new SolidBrush(theme.Accent)) g.FillRoundedRectangle(brush, fill, 3);
+            if (fill.Width > 0) using (var brush = new SolidBrush(accentColor)) g.FillRoundedRectangle(brush, fill, 3);
         }
 
         private void DrawEmptyUsageBar(Graphics g, Theme theme, float y)
@@ -316,11 +614,11 @@ namespace AgentUsage.Windows
             using (var brush = new SolidBrush(theme.Track)) g.FillRoundedRectangle(brush, new RectangleF(12, y + 19, 336, 6), 3);
         }
 
-        private void DrawChart(Graphics g, Theme theme, RectangleF bounds, CodexActivitySnapshot activity)
+        private void DrawChart(Graphics g, Theme theme, RectangleF bounds, CodexActivitySnapshot activity, bool isRefreshing)
         {
             if (activity == null || activity.DailyUsage.Count == 0)
             {
-                DrawText(g, refreshing ? "Loading activity…" : "Activity unavailable", theme.Secondary,
+                DrawText(g, isRefreshing ? "Loading activity…" : "Activity unavailable", theme.Secondary,
                     bounds.X, bounds.Y + 30, bounds.Width, 20, 10, FontStyle.Regular, StringAlignment.Center);
                 return;
             }
@@ -429,34 +727,38 @@ namespace AgentUsage.Windows
 
         private void DrawOptions(Graphics g, Theme theme)
         {
-            DrawText(g, "Options", theme.Text, 12, 387, 90, 20, 13, FontStyle.Bold, StringAlignment.Near);
+            float top = layout.OptionsDividerY;
+            DrawText(g, "Options", theme.Text, 12, top + 13, 90, 20, 13, FontStyle.Bold, StringAlignment.Near);
             using (var pen = new Pen(theme.Secondary, 1.6f))
             {
                 PointF[] arrow = optionsExpanded
-                    ? new[] { new PointF(330, 392), new PointF(336, 398), new PointF(342, 392) }
-                    : new[] { new PointF(333, 389), new PointF(339, 395), new PointF(333, 401) };
+                    ? new[] { new PointF(330, top + 18), new PointF(336, top + 24), new PointF(342, top + 18) }
+                    : new[] { new PointF(333, top + 15), new PointF(339, top + 21), new PointF(333, top + 27) };
                 g.DrawLines(pen, arrow);
             }
             if (!optionsExpanded) return;
 
-            DrawOptionLabel(g, theme, "Metric", 431);
-            DrawSegments(g, theme, new RectangleF(70, 427, 278, 27),
-                new[] { "5h%", "7d%", "All limits", "Billing $" }, (int)settings.Metric);
-            DrawOptionLabel(g, theme, "Display", 469);
-            DrawSegments(g, theme, new RectangleF(70, 465, 278, 27),
-                new[] { "Ring", "Percentage", "Ring + Percentage" }, (int)settings.DisplayMode);
-            DrawOptionLabel(g, theme, "Refresh", 508);
-            DrawRefreshSlider(g, theme, new RectangleF(80, 501, 218, 28));
-            DrawText(g, RefreshLabel(settings.RefreshSeconds), theme.Text, 301, 506, 47, 18, 11, FontStyle.Regular, StringAlignment.Far);
+            DrawOptionLabel(g, theme, "Track", top + 57);
+            DrawSegments(g, theme, layout.ProvidersSegmentRect, new[] { "Codex", "Gemini", "Both" }, (int)settings.Providers);
 
-            DrawText(g, "Open on Startup", theme.Text, 12, 545, 180, 20, 11, FontStyle.Bold, StringAlignment.Near);
-            DrawSwitch(g, theme, new RectangleF(308, 541, 40, 22), SettingsStore.OpenOnStartup);
+            DrawOptionLabel(g, theme, "Metric", top + 95);
+            DrawSegments(g, theme, layout.MetricSegmentRect, new[] { "5h%", "7d%", "All limits", "Billing $" }, (int)settings.Metric);
+
+            DrawOptionLabel(g, theme, "Display", top + 133);
+            DrawSegments(g, theme, layout.DisplaySegmentRect, new[] { "Ring", "Percentage", "Ring + Percentage" }, (int)settings.DisplayMode);
+
+            DrawOptionLabel(g, theme, "Refresh", top + 170);
+            DrawRefreshSlider(g, theme, layout.RefreshSliderRect);
+            DrawText(g, RefreshLabel(settings.RefreshSeconds), theme.Text, 301, top + 168, 47, 18, 11, FontStyle.Regular, StringAlignment.Far);
+
+            DrawText(g, "Open on Startup", theme.Text, 12, top + 207, 180, 20, 11, FontStyle.Bold, StringAlignment.Near);
+            DrawSwitch(g, theme, new RectangleF(308, top + 203, 40, 22), SettingsStore.OpenOnStartup);
+
             string updateTitle = updateCheckInProgress
                 ? "Checking for Updates..."
                 : latestVersion == null ? "Check for Updates" : "Update v" + latestVersion + " Available - Open";
-            DrawText(g, updateTitle,
-                theme.Text, 12, 578, 336, 22, 11, FontStyle.Bold, StringAlignment.Near);
-            DrawText(g, "Quit AgentUsage", theme.Text, 12, 609, 336, 22, 11, FontStyle.Bold, StringAlignment.Near);
+            DrawText(g, updateTitle, theme.Text, 12, top + 240, 336, 22, 11, FontStyle.Bold, StringAlignment.Near);
+            DrawText(g, "Quit AgentUsage", theme.Text, 12, top + 271, 336, 22, 11, FontStyle.Bold, StringAlignment.Near);
         }
 
         private ActivityPeriod CurrentPeriod { get { return previewPeriod ?? settings.Period; } }
@@ -488,11 +790,17 @@ namespace AgentUsage.Windows
             {
                 using (var pen = new Pen(theme.Rule, 1)) g.DrawLine(pen, bounds.Left + width * i, bounds.Top + 5, bounds.Left + width * i, bounds.Bottom - 5);
             }
+            float fontSize = 10f;
+            for (int i = 0; i < labels.Length; i++)
+            {
+                if (labels[i].Length > 13) { fontSize = 9f; break; }
+            }
             for (int i = 0; i < labels.Length; i++)
             {
                 Color color = i == selected ? theme.SelectedText : theme.Text;
-                DrawText(g, labels[i], color, bounds.Left + width * i, bounds.Top + 4, width, bounds.Height - 6,
-                    10, i == selected ? FontStyle.Bold : FontStyle.Regular, StringAlignment.Center);
+                float topOffset = fontSize < 10f ? 5f : 4f;
+                DrawText(g, labels[i], color, bounds.Left + width * i, bounds.Top + topOffset, width, bounds.Height - 6,
+                    fontSize, i == selected ? FontStyle.Bold : FontStyle.Regular, StringAlignment.Center);
             }
         }
 
@@ -529,8 +837,11 @@ namespace AgentUsage.Windows
 
         private void DrawHover(Graphics g, Theme theme)
         {
-            if (new RectangleF(12, 195, 180, 22).Contains(logicalMouse) && snapshot != null)
-                hoverText = DisplayFormatter.ResetHelp(snapshot);
+            ProviderLayout codexLayout = FindProviderLayout(AiProvider.Codex);
+            UsageSnapshot codexSnapshot = states[AiProvider.Codex].Snapshot;
+            if (codexLayout != null && codexLayout.ResetsHoverRect.Contains(logicalMouse) && codexSnapshot != null)
+                hoverText = DisplayFormatter.ResetHelp(codexSnapshot);
+
             if (string.IsNullOrEmpty(hoverText)) return;
             string[] lines = hoverText.Split(new[] { Environment.NewLine }, StringSplitOptions.None);
             float width = 0;
@@ -548,6 +859,13 @@ namespace AgentUsage.Windows
                     bubble.Width - 18, 16, 9, FontStyle.Regular, StringAlignment.Near);
         }
 
+        private ProviderLayout FindProviderLayout(AiProvider provider)
+        {
+            for (int i = 0; i < layout.Providers.Count; i++)
+                if (layout.Providers[i].Provider == provider) return layout.Providers[i];
+            return null;
+        }
+
         private void HandleMouseMove(object sender, MouseEventArgs e)
         {
             logicalMouse = new Point((int)(e.X / scale), (int)(e.Y / scale));
@@ -559,8 +877,11 @@ namespace AgentUsage.Windows
         private void HandleMouseWheel(object sender, MouseEventArgs e)
         {
             Point point = new Point((int)(e.X / scale), (int)(e.Y / scale));
-            if (!new Rectangle(12, 272, 336, 91).Contains(point) || snapshot == null || snapshot.Activity == null) return;
-            int maximum = Math.Max(0, (snapshot.Activity.DailyUsage.Count + 6) / 7 - (CurrentPeriod == ActivityPeriod.Day ? 24 : 14));
+            ProviderLayout codexLayout = FindProviderLayout(AiProvider.Codex);
+            UsageSnapshot codexSnapshot = states[AiProvider.Codex].Snapshot;
+            if (codexLayout == null || !codexLayout.ShowActivityChart || !codexLayout.ChartRect.Contains(point)
+                || codexSnapshot == null || codexSnapshot.Activity == null) return;
+            int maximum = Math.Max(0, (codexSnapshot.Activity.DailyUsage.Count + 6) / 7 - (CurrentPeriod == ActivityPeriod.Day ? 24 : 14));
             int next = Math.Max(0, Math.Min(maximum, settings.ChartOffsetWeeks + (e.Delta > 0 ? 1 : -1)));
             if (next != settings.ChartOffsetWeeks) { settings.ChartOffsetWeeks = next; Invalidate(); }
         }
@@ -570,7 +891,9 @@ namespace AgentUsage.Windows
             Point point = new Point((int)(e.X / scale), (int)(e.Y / scale));
             string action = HitAction(point);
             if (action == null) return;
-            if (action == "refresh") RefreshUsage();
+            if (action == "refresh:all") RefreshUsage();
+            else if (action == "refresh:codex") RefreshProvider(AiProvider.Codex);
+            else if (action == "refresh:gemini") RefreshProvider(AiProvider.Gemini);
             else if (action == "options")
             {
                 optionsExpanded = !optionsExpanded;
@@ -580,9 +903,42 @@ namespace AgentUsage.Windows
                 NativeMethods.ConfigureWindow(Handle);
                 Invalidate();
             }
-            else if (action.StartsWith("period:")) { settings.Period = (ActivityPeriod)int.Parse(action.Substring(7)); Invalidate(); }
-            else if (action.StartsWith("metric:")) { settings.Metric = (MenuMetric)int.Parse(action.Substring(7)); UpdateTrayAppearance(); Invalidate(); }
-            else if (action.StartsWith("display:")) { settings.DisplayMode = (MenuDisplayMode)int.Parse(action.Substring(8)); UpdateTrayAppearance(); Invalidate(); }
+            else if (action.StartsWith("period:"))
+            {
+                settings.Period = (ActivityPeriod)int.Parse(action.Substring(7));
+                Invalidate();
+            }
+            else if (action.StartsWith("providers:"))
+            {
+                TrackedProvidersMode next = (TrackedProvidersMode)int.Parse(action.Substring(10));
+                if (next != settings.Providers)
+                {
+                    settings.Providers = next;
+                    if (!ProviderInfo.IsTracked(next, selectedProvider))
+                    {
+                        List<AiProvider> tracked = ProviderInfo.Tracked(next);
+                        if (tracked.Count > 0) selectedProvider = tracked[0];
+                    }
+                    UpdateScaleAndSize();
+                    PositionNearTaskbar();
+                    NativeMethods.ConfigureWindow(Handle);
+                    RefreshUsage();
+                    UpdateTrayAppearance();
+                    Invalidate();
+                }
+            }
+            else if (action.StartsWith("metric:"))
+            {
+                settings.Metric = (MenuMetric)int.Parse(action.Substring(7));
+                UpdateTrayAppearance();
+                Invalidate();
+            }
+            else if (action.StartsWith("display:"))
+            {
+                settings.DisplayMode = (MenuDisplayMode)int.Parse(action.Substring(8));
+                UpdateTrayAppearance();
+                Invalidate();
+            }
             else if (action == "slider")
             {
                 float fraction = Math.Max(0, Math.Min(1, (point.X - 85) / 208f));
@@ -602,16 +958,44 @@ namespace AgentUsage.Windows
 
         private string HitAction(Point p)
         {
-            if (new Rectangle(322, 5, 35, 39).Contains(p) || new Rectangle(322, 54, 35, 35).Contains(p)) return "refresh";
-            if (new Rectangle(12, 238, 336, 24).Contains(p)) return "period:" + Math.Min(2, (p.X - 12) / 112);
-            if (new Rectangle(0, 375, 360, 43).Contains(p)) return "options";
+            if (new Rectangle(322, 5, 35, 39).Contains(p)) return "refresh:all";
+
+            for (int i = 0; i < layout.Providers.Count; i++)
+            {
+                ProviderLayout section = layout.Providers[i];
+                if (section.RefreshHit.Contains(p))
+                    return section.Provider == AiProvider.Gemini ? "refresh:gemini" : "refresh:codex";
+                if (section.ShowActivityChart && section.PeriodRect.Contains(p))
+                    return "period:" + Math.Min(2, Math.Max(0, (int)((p.X - section.PeriodRect.Left) / (section.PeriodRect.Width / 3f))));
+            }
+
+            if (layout.OptionsHeaderHit.Contains(p)) return "options";
             if (!optionsExpanded) return null;
-            if (new Rectangle(70, 427, 278, 27).Contains(p)) return "metric:" + Math.Min(3, (p.X - 70) * 4 / 278);
-            if (new Rectangle(70, 465, 278, 27).Contains(p)) return "display:" + Math.Min(2, (p.X - 70) * 3 / 278);
-            if (new Rectangle(75, 498, 230, 34).Contains(p)) return "slider";
-            if (new Rectangle(0, 535, 360, 37).Contains(p)) return "startup";
-            if (new Rectangle(0, 571, 360, 32).Contains(p)) return "updates";
-            if (new Rectangle(0, 603, 360, 35).Contains(p)) return "quit";
+
+            if (layout.ProvidersSegmentRect.Contains(p))
+                return "providers:" + Math.Min(2, Math.Max(0, (int)((p.X - layout.ProvidersSegmentRect.Left) * 3 / layout.ProvidersSegmentRect.Width)));
+            if (layout.MetricSegmentRect.Contains(p))
+                return "metric:" + Math.Min(3, Math.Max(0, (int)((p.X - layout.MetricSegmentRect.Left) * 4 / layout.MetricSegmentRect.Width)));
+            if (layout.DisplaySegmentRect.Contains(p))
+                return "display:" + Math.Min(2, Math.Max(0, (int)((p.X - layout.DisplaySegmentRect.Left) * 3 / layout.DisplaySegmentRect.Width)));
+            if (layout.RefreshSliderHit.Contains(p)) return "slider";
+            if (layout.StartupHit.Contains(p)) return "startup";
+            if (layout.UpdatesHit.Contains(p)) return "updates";
+            if (layout.QuitHit.Contains(p)) return "quit";
+            return null;
+        }
+
+        private NotifyIcon PrimaryVisibleTray()
+        {
+            foreach (AiProvider provider in ProviderInfo.All)
+            {
+                NotifyIcon icon;
+                if (trays.TryGetValue(provider, out icon) && icon != null && icon.Visible) return icon;
+            }
+            foreach (NotifyIcon icon in trays.Values)
+            {
+                if (icon != null) return icon;
+            }
             return null;
         }
 
@@ -626,14 +1010,15 @@ namespace AgentUsage.Windows
                 BeginInvoke((MethodInvoker)delegate
                 {
                     updateCheckInProgress = false;
+                    NotifyIcon targetTray = PrimaryVisibleTray();
                     if (task.IsFaulted)
                     {
                         Exception issue = task.Exception == null ? null : task.Exception.GetBaseException();
                         string detail = issue == null ? "Unknown network error." : issue.Message;
-                        if (interactive && tray != null) tray.ShowBalloonTip(4000, "AgentUsage update check failed", detail, ToolTipIcon.Warning);
+                        if (interactive && targetTray != null) targetTray.ShowBalloonTip(4000, "AgentUsage update check failed", detail, ToolTipIcon.Warning);
                     }
                     else if (IsNewer(task.Result, Version)) latestVersion = task.Result;
-                    else if (interactive && tray != null) tray.ShowBalloonTip(2200, "AgentUsage", "You’re up to date.", ToolTipIcon.Info);
+                    else if (interactive && targetTray != null) targetTray.ShowBalloonTip(2200, "AgentUsage", "You’re up to date.", ToolTipIcon.Info);
                     Invalidate();
                 });
             });
@@ -641,11 +1026,33 @@ namespace AgentUsage.Windows
 
         private void UpdateTrayAppearance()
         {
-            if (tray == null) return;
-            Icon previous = tray.Icon;
-            tray.Icon = TrayIconRenderer.Render(snapshot, settings.Metric, settings.DisplayMode, Theme.Current);
-            if (previous != null) previous.Dispose();
-            tray.Text = TrayIconRenderer.Tooltip(snapshot, refreshing, error);
+            if (trays == null || trays.Count == 0) return;
+
+            List<AiProvider> visibleProviders = ProviderInfo.ActiveTrayProviders(settings.Providers, states);
+            bool multipleActive = visibleProviders.Count > 1;
+            Theme theme = Theme.Current;
+
+            for (int i = 0; i < ProviderInfo.All.Length; i++)
+            {
+                AiProvider provider = ProviderInfo.All[i];
+                NotifyIcon icon;
+                if (!trays.TryGetValue(provider, out icon) || icon == null) continue;
+
+                bool show = visibleProviders.Contains(provider);
+                if (!show)
+                {
+                    icon.Visible = false;
+                    continue;
+                }
+
+                ProviderState state = states[provider];
+                Icon previous = icon.Icon;
+                icon.Icon = TrayIconRenderer.Render(provider, state.Snapshot, settings.Metric, settings.DisplayMode, theme, multipleActive);
+                if (previous != null) previous.Dispose();
+                icon.Text = TrayIconRenderer.Tooltip(provider, state, multipleActive);
+                icon.Visible = true;
+            }
+
             if (TrayAppearanceChanged != null) TrayAppearanceChanged(this, EventArgs.Empty);
         }
 
@@ -658,7 +1065,8 @@ namespace AgentUsage.Windows
         private static string FriendlyPlan(string plan)
         {
             if (string.IsNullOrEmpty(plan)) return "";
-            string cleaned = plan.Replace('_', ' ');
+            string cleaned = plan.Replace('_', ' ').Trim();
+            if (cleaned.IndexOf("AI ", StringComparison.OrdinalIgnoreCase) >= 0) return cleaned;
             return CultureInfo.CurrentCulture.TextInfo.ToTitleCase(cleaned.ToLowerInvariant());
         }
 
@@ -732,15 +1140,48 @@ namespace AgentUsage.Windows
         }
 
         private static void DrawDivider(Graphics g, Theme theme, float y) { using (var pen = new Pen(theme.Rule, 1)) g.DrawLine(pen, 0, y, CanvasWidth, y); }
-        private void DrawBorder(Graphics g, Theme theme) { using (var pen = new Pen(theme.Rule, 1)) g.DrawRectangle(pen, .5f, .5f, CanvasWidth - 1, (optionsExpanded ? ExpandedHeight : CollapsedHeight) - 1); }
+        private void DrawBorder(Graphics g, Theme theme) { using (var pen = new Pen(theme.Rule, 1)) g.DrawRectangle(pen, .5f, .5f, CanvasWidth - 1, layout.TotalHeight - 1); }
         private static void DrawOptionLabel(Graphics g, Theme theme, string text, float y) { DrawText(g, text, theme.Text, 12, y, 52, 20, 11, FontStyle.Bold, StringAlignment.Near); }
 
         private sealed class WeekBucket { public DateTime Start; public long Tokens; }
+
+        private sealed class LayoutState
+        {
+            public readonly List<ProviderLayout> Providers = new List<ProviderLayout>();
+            public readonly List<float> Dividers = new List<float>();
+            public float OptionsDividerY;
+            public RectangleF OptionsHeaderHit;
+            public RectangleF ProvidersSegmentRect;
+            public RectangleF MetricSegmentRect;
+            public RectangleF DisplaySegmentRect;
+            public RectangleF RefreshSliderRect;
+            public RectangleF RefreshSliderHit;
+            public RectangleF StartupHit;
+            public RectangleF UpdatesHit;
+            public RectangleF QuitHit;
+            public int TotalHeight = 418;
+        }
+
+        private sealed class ProviderLayout
+        {
+            public AiProvider Provider;
+            public float Top;
+            public float Bottom;
+            public RectangleF RefreshHit;
+            public float TokensY;
+            public float ResetsY;
+            public RectangleF ResetsHoverRect;
+            public float CreditsY;
+            public float ErrorY;
+            public bool ShowActivityChart;
+            public RectangleF PeriodRect;
+            public RectangleF ChartRect;
+        }
     }
 
     internal sealed class Theme
     {
-        public Color Background, Text, Secondary, Accent, Track, Rule, Control, Selected, SelectedText, CellEmpty, Error, Tooltip, TooltipText;
+        public Color Background, Text, Secondary, Accent, GeminiAccent, Track, Rule, Control, Selected, SelectedText, CellEmpty, Error, Tooltip, TooltipText;
 
         public static Theme Current
         {
@@ -757,21 +1198,36 @@ namespace AgentUsage.Windows
             }
         }
 
-        private static Theme Light()
+        public static bool TaskbarIsDark
+        {
+            get
+            {
+                try
+                {
+                    object value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", 0);
+                    return Convert.ToInt32(value) == 0;
+                }
+                catch { return true; }
+            }
+        }
+
+        public static Theme Light()
         {
             return new Theme {
                 Background = Color.FromArgb(246, 246, 242), Text = Color.FromArgb(35, 35, 37), Secondary = Color.FromArgb(91, 91, 96),
-                Accent = Color.FromArgb(66, 137, 246), Track = Color.FromArgb(217, 217, 210), Rule = Color.FromArgb(205, 205, 199),
+                Accent = Color.FromArgb(66, 137, 246), GeminiAccent = Color.FromArgb(123, 97, 255),
+                Track = Color.FromArgb(217, 217, 210), Rule = Color.FromArgb(205, 205, 199),
                 Control = Color.FromArgb(227, 227, 222), Selected = Color.FromArgb(151, 151, 145), SelectedText = Color.White,
                 CellEmpty = Color.FromArgb(226, 228, 224), Error = Color.FromArgb(190, 42, 42), Tooltip = Color.FromArgb(39, 39, 42), TooltipText = Color.White
             };
         }
 
-        private static Theme Dark()
+        public static Theme Dark()
         {
             return new Theme {
                 Background = Color.FromArgb(43, 43, 48), Text = Color.FromArgb(241, 241, 243), Secondary = Color.FromArgb(190, 190, 195),
-                Accent = Color.FromArgb(79, 143, 247), Track = Color.FromArgb(76, 76, 82), Rule = Color.FromArgb(84, 84, 90),
+                Accent = Color.FromArgb(79, 143, 247), GeminiAccent = Color.FromArgb(149, 128, 255),
+                Track = Color.FromArgb(76, 76, 82), Rule = Color.FromArgb(84, 84, 90),
                 Control = Color.FromArgb(67, 67, 73), Selected = Color.FromArgb(112, 108, 120), SelectedText = Color.White,
                 CellEmpty = Color.FromArgb(65, 67, 71), Error = Color.FromArgb(255, 120, 112), Tooltip = Color.FromArgb(235, 235, 239), TooltipText = Color.FromArgb(28, 28, 31)
             };
@@ -780,7 +1236,12 @@ namespace AgentUsage.Windows
 
     internal static class TrayIconRenderer
     {
-        public static Icon Render(UsageSnapshot snapshot, MenuMetric metric, MenuDisplayMode mode, Theme theme)
+        public static Icon Render(AiProvider provider, UsageSnapshot snapshot, MenuMetric metric, MenuDisplayMode mode, Theme theme, bool multipleActive)
+        {
+            return Render(provider, snapshot, metric, mode, theme, multipleActive, Theme.TaskbarIsDark);
+        }
+
+        public static Icon Render(AiProvider provider, UsageSnapshot snapshot, MenuMetric metric, MenuDisplayMode mode, Theme theme, bool multipleActive, bool darkTaskbar)
         {
             using (var bitmap = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             using (Graphics g = Graphics.FromImage(bitmap))
@@ -790,25 +1251,43 @@ namespace AgentUsage.Windows
                 RateWindow outer = null, inner = null;
                 if (snapshot != null)
                 {
-                    outer = metric == MenuMetric.SevenDay ? snapshot.SevenDay : snapshot.FiveHour;
-                    if (metric == MenuMetric.AllLimits) inner = snapshot.SevenDay;
+                    outer = metric == MenuMetric.SevenDay
+                        ? (snapshot.SevenDay ?? snapshot.FiveHour)
+                        : (snapshot.FiveHour ?? snapshot.SevenDay);
+                    if (metric == MenuMetric.AllLimits && snapshot.FiveHour != null && snapshot.SevenDay != null)
+                        inner = snapshot.SevenDay;
                 }
                 string text = "--";
                 if (metric == MenuMetric.Billing) text = "$";
                 else if (outer != null) text = Math.Round(outer.RemainingPercent).ToString("0");
 
+                Color accent = provider == AiProvider.Gemini ? theme.GeminiAccent : theme.Accent;
                 if (metric == MenuMetric.Billing || mode == MenuDisplayMode.Percentage)
                 {
-                    DrawPercentagePill(g, text, outer, theme, false);
+                    DrawPercentagePill(g, text, outer, accent, false);
                 }
                 else if (mode == MenuDisplayMode.RingAndPercentage)
                 {
-                    DrawPercentagePill(g, text, outer, theme, true);
+                    DrawPercentagePill(g, text, outer, accent, true);
                 }
                 else
                 {
-                    DrawRing(g, new RectangleF(2.5f, 2.5f, 27, 27), outer == null ? 0 : outer.RemainingPercent, Color.White, 3.3f);
-                    if (metric == MenuMetric.AllLimits) DrawRing(g, new RectangleF(8, 8, 16, 16), inner == null ? 0 : inner.RemainingPercent, Color.White, 2.3f);
+                    if (provider == AiProvider.Gemini)
+                    {
+                        Color start = darkTaskbar ? Color.FromArgb(96, 165, 250) : Color.FromArgb(66, 104, 232);
+                        Color end = darkTaskbar ? Color.FromArgb(167, 139, 250) : Color.FromArgb(138, 86, 212);
+                        Color track = darkTaskbar ? Color.FromArgb(95, 167, 139, 250) : Color.FromArgb(95, 123, 97, 255);
+                        DrawGradientRing(g, new RectangleF(2.5f, 2.5f, 27, 27), outer == null ? 0 : outer.RemainingPercent, start, end, track, 3.3f);
+                        if (inner != null)
+                            DrawGradientRing(g, new RectangleF(8, 8, 16, 16), inner.RemainingPercent, start, end, track, 2.3f);
+                    }
+                    else
+                    {
+                        Color ringColor = darkTaskbar ? Color.White : Color.FromArgb(35, 35, 39);
+                        DrawRing(g, new RectangleF(2.5f, 2.5f, 27, 27), outer == null ? 0 : outer.RemainingPercent, ringColor, 3.3f);
+                        if (inner != null)
+                            DrawRing(g, new RectangleF(8, 8, 16, 16), inner.RemainingPercent, ringColor, 2.3f);
+                    }
                 }
                 IntPtr handle = bitmap.GetHicon();
                 try { return (Icon)Icon.FromHandle(handle).Clone(); }
@@ -816,10 +1295,10 @@ namespace AgentUsage.Windows
             }
         }
 
-        private static void DrawPercentagePill(Graphics g, string text, RateWindow window, Theme theme, bool showProgressRing)
+        private static void DrawPercentagePill(Graphics g, string text, RateWindow window, Color accent, bool showProgressRing)
         {
             RectangleF pill = new RectangleF(.75f, 5.25f, 30.5f, 21.5f);
-            using (var background = new SolidBrush(showProgressRing ? Color.FromArgb(225, 43, 43, 47) : theme.Accent))
+            using (var background = new SolidBrush(showProgressRing ? Color.FromArgb(225, 43, 43, 47) : accent))
                 g.FillRoundedRectangle(background, pill, 6.5f);
 
             if (showProgressRing)
@@ -830,7 +1309,7 @@ namespace AgentUsage.Windows
                 float progressWidth = 26.5f * remaining / 100f;
                 if (progressWidth > 0)
                 {
-                    using (var progress = new Pen(theme.Accent, 2.4f))
+                    using (var progress = new Pen(accent, 2.4f))
                     {
                         progress.StartCap = LineCap.Round;
                         progress.EndCap = LineCap.Round;
@@ -869,17 +1348,51 @@ namespace AgentUsage.Windows
         private static void DrawRing(Graphics g, RectangleF rect, double percent, Color color, float width)
         {
             using (var track = new Pen(Color.FromArgb(90, color), width)) g.DrawEllipse(track, rect);
-            using (var pen = new Pen(color, width)) { pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; g.DrawArc(pen, rect, -90, (float)(360 * Math.Max(0, Math.Min(100, percent)) / 100)); }
+            float sweep = (float)(360 * Math.Max(0, Math.Min(100, percent)) / 100);
+            if (sweep <= 0) return;
+            using (var pen = new Pen(color, width))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, rect, -90, sweep);
+            }
         }
 
-        public static string Tooltip(UsageSnapshot snapshot, bool refreshing, string error)
+        private static void DrawGradientRing(Graphics g, RectangleF rect, double percent, Color start, Color end, Color trackColor, float width)
         {
-            if (refreshing && snapshot == null) return "AgentUsage - Refreshing";
-            if (snapshot == null) return "AgentUsage - " + (string.IsNullOrEmpty(error) ? "No data" : "Codex unavailable");
-            var lines = new List<string> { "AgentUsage" };
-            if (snapshot.FiveHour != null) lines.Add(snapshot.FiveHour.DurationLabel + ": " + DisplayFormatter.Percent(snapshot.FiveHour.RemainingPercent) + " remaining");
-            if (snapshot.SevenDay != null) lines.Add(snapshot.SevenDay.DurationLabel + ": " + DisplayFormatter.Percent(snapshot.SevenDay.RemainingPercent) + " remaining");
-            string value = string.Join("\n", lines.ToArray());
+            using (var track = new Pen(trackColor, width)) g.DrawEllipse(track, rect);
+            float sweep = (float)(360 * Math.Max(0, Math.Min(100, percent)) / 100);
+            if (sweep <= 0) return;
+            using (var brush = new LinearGradientBrush(rect, start, end, 45f))
+            using (var pen = new Pen(brush, width))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, rect, -90, sweep);
+            }
+        }
+
+        public static string Tooltip(AiProvider provider, ProviderState state, bool multipleActive)
+        {
+            string title = multipleActive ? ProviderInfo.TrayTitle(provider) : "AgentUsage - " + ProviderInfo.DisplayName(provider);
+            if (state == null) return TrimTooltip(title);
+            if (state.Refreshing && state.Snapshot == null) return TrimTooltip(title + " (Refreshing)");
+            if (state.Snapshot == null)
+            {
+                string status = string.IsNullOrEmpty(state.Error) ? "No data" : "Unavailable";
+                return TrimTooltip(title + " - " + status);
+            }
+
+            var lines = new List<string> { ProviderInfo.TrayTitle(provider) };
+            if (state.Snapshot.FiveHour != null)
+                lines.Add(state.Snapshot.FiveHour.DurationLabel + ": " + DisplayFormatter.Percent(state.Snapshot.FiveHour.RemainingPercent) + " left");
+            if (state.Snapshot.SevenDay != null)
+                lines.Add(state.Snapshot.SevenDay.DurationLabel + ": " + DisplayFormatter.Percent(state.Snapshot.SevenDay.RemainingPercent) + " left");
+            return TrimTooltip(string.Join("\n", lines.ToArray()));
+        }
+
+        private static string TrimTooltip(string value)
+        {
             return value.Length > 63 ? value.Substring(0, 63) : value;
         }
     }
@@ -888,7 +1401,10 @@ namespace AgentUsage.Windows
     {
         public static void FillRoundedRectangle(this Graphics graphics, Brush brush, RectangleF bounds, float radius)
         {
-            float diameter = radius * 2;
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            float clamped = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2f);
+            if (clamped <= 0.05f) { graphics.FillRectangle(brush, bounds); return; }
+            float diameter = clamped * 2;
             using (var path = new GraphicsPath())
             {
                 path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
@@ -900,10 +1416,12 @@ namespace AgentUsage.Windows
             }
         }
 
-
         public static void DrawRoundedRectangle(this Graphics graphics, Pen pen, RectangleF bounds, float radius)
         {
-            float diameter = radius * 2;
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            float clamped = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2f);
+            if (clamped <= 0.05f) { graphics.DrawRectangle(pen, bounds.X, bounds.Y, bounds.Width, bounds.Height); return; }
+            float diameter = clamped * 2;
             using (var path = new GraphicsPath())
             {
                 path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
